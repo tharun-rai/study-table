@@ -1,0 +1,488 @@
+import ctypes
+import smtplib
+import sys
+import time
+import tkinter as tk
+from email.message import EmailMessage
+from tkinter import messagebox
+
+import cv2
+import winsound
+
+try:
+    from mediapipe.python.solutions.face_mesh import FaceMesh
+except Exception:
+    FaceMesh = None
+
+
+CAMERA_INDEX = 0
+AUTO_START_ON_OPEN = "--auto-start" in sys.argv
+
+# Gmail setup. Use a Gmail App Password, not your normal Gmail password.
+GMAIL_SENDER = "tharunrai07@gmail.com"
+GMAIL_APP_PASSWORD = "cnjv xgvg kdiw drwe"
+GMAIL_RECEIVERS = ["024mqcs25ganesh@gmail.com"]
+EMAIL_COOLDOWN_SECONDS = 120
+
+BACKGROUND_LEARN_SECONDS = 5
+PRESENT_CONFIRM_SECONDS = 2.0
+ABSENT_CONFIRM_SECONDS = 1.5
+DISTRACTION_ALERT_COUNT = 3
+EYE_DOWN_LIMIT = 0.62
+
+MIN_CONTOUR_AREA = 4000
+TOTAL_MOTION_AREA_LIMIT = 22000
+
+ALLOWED_WINDOW_KEYWORDS = [
+    "visual studio code",
+    "vs code",
+    "python",
+    "google classroom",
+    "classroom",
+    "geeksforgeeks",
+    "w3schools" ,
+    "coursera",
+    "udemy",
+    "pdf","whatsapp","gmail",
+]
+
+BLOCKED_WINDOW_KEYWORDS = [
+    "instagram",
+    "facebook",
+    "netflix",
+    "spotify",
+    "game",
+]
+
+
+def get_active_window_title():
+    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    ctypes.windll.user32.GetWindowTextW(hwnd, buffer, length + 1)
+    return buffer.value.lower()
+
+
+class GmailFocusDashboard:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Study Focus Monitor")
+        self.root.geometry("760x560")
+        self.root.resizable(False, False)
+        self.root.configure(bg="#101820")
+
+        self.camera = None
+        self.background = None
+        self.face_mesh = None
+        if FaceMesh is not None:
+            self.face_mesh = FaceMesh(
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+
+        self.face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+
+        self.running = False
+        self.present = False
+        self.face_visible = False
+        self.eyes_on_screen = False
+        self.allowed_window = True
+
+        self.study_seconds = 0
+        self.idle_seconds = 0
+        self.distracted_seconds = 0
+
+        self.start_time = None
+        self.last_tick = time.time()
+        self.motion_start_time = None
+        self.no_motion_start_time = None
+        self.was_distracted = False
+        self.distraction_count = 0
+        self.last_email_time = 0
+        self.motion_area = 0
+        self.active_window_title = "unknown"
+
+        self.build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Control-s>", lambda event: self.start_sensing())
+        self.root.bind("<Control-t>", lambda event: self.stop_sensing())
+        self.root.bind("<Control-r>", lambda event: self.reset_timers())
+
+        if AUTO_START_ON_OPEN:
+            self.root.after(700, self.start_sensing)
+
+    def build_ui(self):
+        header = tk.Frame(self.root, bg="#101820")
+        header.pack(fill="x", padx=28, pady=(24, 10))
+
+        tk.Label(
+            header,
+            text="Study Focus Monitor",
+            font=("Segoe UI", 26, "bold"),
+            bg="#101820",
+            fg="#f2f7f2",
+        ).pack(anchor="w")
+
+        tk.Label(
+            header,
+            text="Presence, attention, app usage, and Gmail alerts",
+            font=("Segoe UI", 11),
+            bg="#101820",
+            fg="#9fb3c8",
+        ).pack(anchor="w", pady=(4, 0))
+
+        self.status_label = tk.Label(
+            self.root,
+            text="READY",
+            font=("Segoe UI", 34, "bold"),
+            bg="#101820",
+            fg="#9fb3c8",
+        )
+        self.status_label.pack(pady=(8, 16))
+
+        grid = tk.Frame(self.root, bg="#101820")
+        grid.pack(padx=24, pady=4)
+
+        self.study_value = self.make_metric(grid, "STUDY", "#35d07f", 0, 0)
+        self.idle_value = self.make_metric(grid, "IDLE", "#ff6b6b", 0, 1)
+        self.distracted_value = self.make_metric(grid, "DISTRACTED", "#ffbd59", 0, 2)
+
+        self.warning_label = tk.Label(
+            self.root,
+            text="Click Start, or open using shortcut to auto-start.",
+            font=("Segoe UI", 15, "bold"),
+            bg="#101820",
+            fg="#f2f7f2",
+            wraplength=700,
+        )
+        self.warning_label.pack(pady=(26, 8))
+
+        self.info_label = tk.Label(
+            self.root,
+            text="Motion: 0 | Distractions: 0/3 | Active window: unknown",
+            font=("Consolas", 10),
+            bg="#101820",
+            fg="#9fb3c8",
+            wraplength=700,
+        )
+        self.info_label.pack(pady=(0, 20))
+
+        buttons = tk.Frame(self.root, bg="#101820")
+        buttons.pack()
+
+        self.start_button = self.make_button(buttons, "Start", self.start_sensing, "#35d07f", 0)
+        self.stop_button = self.make_button(buttons, "Stop", self.stop_sensing, "#5d7285", 1)
+        self.reset_button = self.make_button(buttons, "Reset", self.reset_timers, "#ff6b6b", 2)
+        self.stop_button.config(state=tk.DISABLED)
+
+        tk.Label(
+            self.root,
+            text="Ctrl+S Start | Ctrl+T Stop | Ctrl+R Reset",
+            font=("Segoe UI", 10),
+            bg="#101820",
+            fg="#71869b",
+        ).pack(pady=(26, 0))
+
+    def make_metric(self, parent, title, color, row, col):
+        frame = tk.Frame(parent, bg="#182633", width=220, height=120, highlightthickness=1, highlightbackground="#284052")
+        frame.grid(row=row, column=col, padx=9)
+        frame.pack_propagate(False)
+
+        tk.Label(frame, text=title, font=("Segoe UI", 12, "bold"), bg="#182633", fg="#9fb3c8").pack(pady=(18, 4))
+        value = tk.Label(frame, text="00:00:00", font=("Consolas", 25, "bold"), bg="#182633", fg=color)
+        value.pack()
+        return value
+
+    def make_button(self, parent, text, command, color, col):
+        button = tk.Button(
+            parent,
+            text=text,
+            width=12,
+            command=command,
+            font=("Segoe UI", 12, "bold"),
+            bg=color,
+            fg="#101820",
+            activebackground=color,
+            relief="flat",
+            padx=10,
+            pady=9,
+        )
+        button.grid(row=0, column=col, padx=9)
+        return button
+
+    def start_sensing(self):
+        if self.running:
+            return
+
+        self.camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+        if not self.camera.isOpened():
+            messagebox.showerror("Camera Error", "Camera not opening. Try CAMERA_INDEX = 1.")
+            self.camera = None
+            return
+
+        self.running = True
+        self.present = False
+        self.face_visible = False
+        self.eyes_on_screen = False
+        self.allowed_window = True
+        self.background = None
+        self.start_time = time.time()
+        self.last_tick = time.time()
+        self.motion_start_time = None
+        self.no_motion_start_time = None
+        self.was_distracted = False
+
+        self.start_button.config(state=tk.DISABLED)
+        self.stop_button.config(state=tk.NORMAL)
+        self.set_status("LEARNING", "#ffbd59")
+        self.warning_label.config(text="Keep the study place empty for 5 seconds.")
+        self.update_loop()
+
+    def stop_sensing(self):
+        self.running = False
+        self.present = False
+        self.release_camera()
+        self.start_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+        self.set_status("STOPPED", "#9fb3c8")
+        self.warning_label.config(text="Sensing stopped.")
+
+    def reset_timers(self):
+        self.study_seconds = 0
+        self.idle_seconds = 0
+        self.distracted_seconds = 0
+        self.distraction_count = 0
+        self.was_distracted = False
+        self.update_timer_labels()
+
+    def update_loop(self):
+        if not self.running:
+            return
+
+        ret, frame = self.camera.read()
+        if not ret:
+            self.stop_sensing()
+            messagebox.showerror("Camera Error", "Frame not received from camera.")
+            return
+
+        current_time = time.time()
+        frame = cv2.flip(frame, 1)
+        frame = cv2.resize(frame, (640, 480))
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (21, 21), 0)
+
+        if self.background is None:
+            self.background = gray.copy().astype("float")
+
+        if current_time - self.start_time < BACKGROUND_LEARN_SECONDS:
+            cv2.accumulateWeighted(gray, self.background, 0.5)
+            remaining = int(BACKGROUND_LEARN_SECONDS - (current_time - self.start_time)) + 1
+            self.warning_label.config(text=f"Learning empty background... {remaining}s")
+            self.root.after(40, self.update_loop)
+            return
+
+        self.detect_presence(gray, current_time)
+        self.detect_attention(frame)
+        self.detect_active_window()
+        self.update_timers(current_time)
+        self.update_dashboard()
+
+        self.root.after(40, self.update_loop)
+
+    def detect_presence(self, gray, current_time):
+        difference = cv2.absdiff(gray, cv2.convertScaleAbs(self.background))
+        threshold = cv2.threshold(difference, 50, 255, cv2.THRESH_BINARY)[1]
+        threshold = cv2.dilate(threshold, None, iterations=2)
+        contours, _ = cv2.findContours(threshold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        total_motion_area = 0
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area >= MIN_CONTOUR_AREA:
+                total_motion_area += area
+
+        self.motion_area = total_motion_area
+        motion_now = total_motion_area > TOTAL_MOTION_AREA_LIMIT
+
+        if motion_now:
+            self.no_motion_start_time = None
+            if self.motion_start_time is None:
+                self.motion_start_time = current_time
+            if not self.present and current_time - self.motion_start_time >= PRESENT_CONFIRM_SECONDS:
+                self.present = True
+                winsound.Beep(1000, 150)
+        else:
+            self.motion_start_time = None
+            if self.no_motion_start_time is None:
+                self.no_motion_start_time = current_time
+            if self.present and current_time - self.no_motion_start_time >= ABSENT_CONFIRM_SECONDS:
+                self.present = False
+                winsound.Beep(500, 220)
+            if not self.present:
+                cv2.accumulateWeighted(gray, self.background, 0.03)
+
+    def detect_attention(self, frame):
+        if self.face_mesh is not None:
+            self.detect_attention_with_eyes(frame)
+            return
+
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = self.face_cascade.detectMultiScale(
+            gray_frame,
+            scaleFactor=1.08,
+            minNeighbors=4,
+            minSize=(60, 60),
+        )
+        self.face_visible = len(faces) > 0
+        self.eyes_on_screen = self.face_visible
+
+    def detect_attention_with_eyes(self, frame):
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = self.face_mesh.process(rgb)
+
+        if not result.multi_face_landmarks:
+            self.face_visible = False
+            self.eyes_on_screen = False
+            return
+
+        landmarks = result.multi_face_landmarks[0].landmark
+        right_eye_ratio = self.get_eye_vertical_ratio(landmarks, 159, 145, 468)
+        left_eye_ratio = self.get_eye_vertical_ratio(landmarks, 386, 374, 473)
+        average_eye_ratio = (right_eye_ratio + left_eye_ratio) / 2
+
+        self.face_visible = True
+        self.eyes_on_screen = average_eye_ratio < EYE_DOWN_LIMIT
+
+    @staticmethod
+    def get_eye_vertical_ratio(landmarks, top_index, bottom_index, iris_index):
+        top_y = landmarks[top_index].y
+        bottom_y = landmarks[bottom_index].y
+        iris_y = landmarks[iris_index].y
+        eye_height = max(bottom_y - top_y, 0.001)
+        return (iris_y - top_y) / eye_height
+
+    def detect_active_window(self):
+        title = get_active_window_title()
+        self.active_window_title = title[:90] if title else "unknown"
+        has_blocked = any(word in title for word in BLOCKED_WINDOW_KEYWORDS)
+        has_allowed = any(word in title for word in ALLOWED_WINDOW_KEYWORDS)
+        self.allowed_window = has_allowed and not has_blocked
+
+    def update_timers(self, current_time):
+        elapsed = current_time - self.last_tick
+        self.last_tick = current_time
+
+        distracted_now = self.present and (
+            not self.face_visible or not self.eyes_on_screen or not self.allowed_window
+        )
+
+        if not self.present:
+            self.idle_seconds += elapsed
+        elif distracted_now:
+            self.distracted_seconds += elapsed
+        else:
+            self.study_seconds += elapsed
+
+    def update_dashboard(self):
+        distracted_now = self.present and (
+            not self.face_visible or not self.eyes_on_screen or not self.allowed_window
+        )
+
+        if distracted_now and not self.was_distracted:
+            self.distraction_count += 1
+            if self.distraction_count >= DISTRACTION_ALERT_COUNT:
+                self.send_gmail_alert("student is distracted")
+                self.distraction_count = 0
+
+        self.was_distracted = distracted_now
+
+        if not self.present:
+            self.set_status("IDLE", "#ff6b6b")
+            message = "Student is not present."
+        elif not self.face_visible:
+            self.set_status("DISTRACTED", "#ffbd59")
+            message = "Face is not visible."
+        elif not self.eyes_on_screen:
+            self.set_status("DISTRACTED", "#ffbd59")
+            message = "Eyes are looking down. Possible phone use."
+        elif not self.allowed_window:
+            self.set_status("DISTRACTED", "#ffbd59")
+            message = "Non-study app or tab is active."
+        else:
+            self.set_status("STUDYING", "#35d07f")
+            message = "Focused: student is studying."
+
+        self.warning_label.config(text=message)
+        self.info_label.config(
+            text=(
+                f"Motion: {int(self.motion_area)} | "
+                f"Distractions: {self.distraction_count}/{DISTRACTION_ALERT_COUNT} | "
+                f"Eyes on screen: {self.eyes_on_screen} | "
+                f"Active window: {self.active_window_title}"
+            )
+        )
+        self.update_timer_labels()
+
+    def send_gmail_alert(self, body):
+        if (
+            GMAIL_SENDER == "yourgmail@gmail.com"
+            or GMAIL_APP_PASSWORD == "your-16-digit-app-password"
+            or not GMAIL_RECEIVERS
+        ):
+            print("Gmail is not configured.")
+            return
+
+        current_time = time.time()
+        if current_time - self.last_email_time < EMAIL_COOLDOWN_SECONDS:
+            return
+
+        self.last_email_time = current_time
+        message = EmailMessage()
+        message["Subject"] = "Smart Study Alert"
+        message["From"] = GMAIL_SENDER
+        message["To"] = ", ".join(GMAIL_RECEIVERS)
+        message.set_content(body)
+
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=8) as smtp:
+                smtp.login(GMAIL_SENDER, GMAIL_APP_PASSWORD)
+                smtp.send_message(message)
+        except Exception as error:
+            print("Gmail alert failed:", error)
+
+    def update_timer_labels(self):
+        self.study_value.config(text=self.format_time(self.study_seconds))
+        self.idle_value.config(text=self.format_time(self.idle_seconds))
+        self.distracted_value.config(text=self.format_time(self.distracted_seconds))
+
+    def set_status(self, text, color):
+        self.status_label.config(text=text, fg=color)
+
+    def release_camera(self):
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+
+    def close(self):
+        self.running = False
+        self.release_camera()
+        self.root.destroy()
+
+    @staticmethod
+    def format_time(seconds):
+        seconds = int(seconds)
+        hours = seconds // 3600
+        minutes = (seconds % 3600) // 60
+        secs = seconds % 60
+        return f"{hours:02}:{minutes:02}:{secs:02}"
+
+
+if __name__ == "__main__":
+    app_root = tk.Tk()
+    GmailFocusDashboard(app_root)
+    app_root.mainloop()
